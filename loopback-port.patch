@@ -1,0 +1,255 @@
+diff --git a/apple/ClashClient/Extension/ExtensionProvider.swift b/apple/ClashClient/Extension/ExtensionProvider.swift
+index efc4aee..2be44c6 100644
+--- a/apple/ClashClient/Extension/ExtensionProvider.swift
++++ b/apple/ClashClient/Extension/ExtensionProvider.swift
+@@ -3105,14 +3105,13 @@ extension ExtensionProvider: ClashPlatformInterfaceProtocol {
+          
+          
+          
+-        #if os(iOS)
+-        let loopback4: [NEIPv4Route] = []
+-        let loopback6: [NEIPv6Route] = []
+-        #else
+         let loopback4 = options.getInet4LoopbackAddress().map(collectV4Routes) ?? []
+         let loopback6 = options.getInet6LoopbackAddress().map(collectV6Routes) ?? []
+-        #endif
++        #if os(iOS)
++        let loopbackConfigured = !v4Addr.isEmpty && !loopback4.isEmpty
++        #else
+         let loopbackConfigured = false
++        #endif
+         let splitTable = ClashTunnelRouteShaping.usesSplitTable(
+             strictRoute: options.getStrictRoute(), enforceRoutes: enforceRoutes,
+             loopbackConfigured: loopbackConfigured, switches: routeShapeSwitches
+diff --git a/apple/ClashClient/Sources/AppArchitecture/ProfileRoutingDomain.swift b/apple/ClashClient/Sources/AppArchitecture/ProfileRoutingDomain.swift
+index f1227ff..cf31967 100644
+--- a/apple/ClashClient/Sources/AppArchitecture/ProfileRoutingDomain.swift
++++ b/apple/ClashClient/Sources/AppArchitecture/ProfileRoutingDomain.swift
+@@ -277,12 +277,10 @@ struct ProfileRoutePresetDraft: Equatable {
+            !ipv6Addresses.values.allSatisfy(Self.isValidIPv6Prefix) {
+             throw ProfileRoutingDraftError.invalidIPv6Prefix
+         }
+-        #if !os(iOS)
+         if loopbackAddresses.isOverridden,
+            !loopbackAddresses.values.allSatisfy(Self.isValidIPAddress) {
+             throw ProfileRoutingDraftError.invalidLoopbackAddress
+         }
+-        #endif
+         if [includedRouteSets, excludedRouteSets].contains(where: {
+             $0.isOverridden && !$0.values.allSatisfy(Self.isValidRouteSetName)
+         }) {
+@@ -303,9 +301,7 @@ struct ProfileRoutePresetDraft: Equatable {
+         includedRouteSets.apply(key: "route-address-set", to: &patch)
+         excludedRouteSets.apply(key: "route-exclude-address-set", to: &patch)
+         ipv6Addresses.apply(key: "inet6-address", to: &patch)
+-        #if !os(iOS)
+         loopbackAddresses.apply(key: "loopback-address", to: &patch)
+-        #endif
+         patch.tunSet("strict-route", strictRoute.boolValue)
+         patch.tunSet("endpoint-independent-nat", endpointIndependentNAT.boolValue)
+         patch.tunSet("udp-timeout", udpTimeout)
+diff --git a/apple/ClashClient/Sources/ConfigStore/ConfigTransforms.swift b/apple/ClashClient/Sources/ConfigStore/ConfigTransforms.swift
+index 44b4548..f1ebe99 100644
+--- a/apple/ClashClient/Sources/ConfigStore/ConfigTransforms.swift
++++ b/apple/ClashClient/Sources/ConfigStore/ConfigTransforms.swift
+@@ -2341,7 +2341,8 @@ enum ConfigTransforms {
+             appendAPNsFakeIPFilter(to: &root)
+         }
+         #if os(iOS)
+-        root = droppingFieldsIOSDoesNotRun(root)
++        dropIPv6FakePoolBesideALoopbackAddress(&root)
++        root = droppingReflectIPRewritesOnIOS(root)
+         #endif
+         return root
+     }
+@@ -2351,22 +2352,19 @@ enum ConfigTransforms {
+      
+      
+      
+-    static func droppingFieldsIOSDoesNotRun(_ root: OrderedJSON) -> OrderedJSON {
++    private static func dropIPv6FakePoolBesideALoopbackAddress(_ root: inout OrderedJSON) {
++        guard case let .array(addresses)? = root.topLevelValue("tun")?.topLevelValue("loopback-address"),
++              addresses.contains(where: { address in
++                  guard case let .string(text) = address else { return false }
++                  var parsed = in_addr()
++                  return inet_pton(AF_INET, String(text.split(separator: "/").first ?? ""), &parsed) == 1
++              }),
++              root.topLevelValue("dns")?.topLevelValue("fake-ip-range6") != nil else { return }
++        root = root.setting(path: ["dns", "fake-ip-range6"], to: nil)
++    }
++
++    static func droppingReflectIPRewritesOnIOS(_ root: OrderedJSON) -> OrderedJSON {
+         var root = root
+-        if case let .object(tun)? = root.topLevelValue("tun"), tun.contains(where: { $0.key == "loopback-address" }) {
+-            root = root.settingTopLevel("tun", to: .object(tun.filter { $0.key != "loopback-address" }))
+-        }
+-        if case let .array(listeners)? = root.topLevelValue("listeners") {
+-            var changed = false
+-            let kept = listeners.map { listener -> OrderedJSON in
+-                guard case let .object(fields) = listener, fields.contains(where: { $0.key == "loopback-address" }) else {
+-                    return listener
+-                }
+-                changed = true
+-                return .object(fields.filter { $0.key != "loopback-address" })
+-            }
+-            if changed { root = root.settingTopLevel("listeners", to: .array(kept)) }
+-        }
+         if case let .array(rows)? = root.topLevelValue("x-clash-ip-rewrite") {
+             let kept = rows.filter { !isReflectRewrite($0) }
+             if kept.count != rows.count {
+diff --git a/apple/ClashClient/Sources/ConfigUI/ConfigurationEditorSupport.swift b/apple/ClashClient/Sources/ConfigUI/ConfigurationEditorSupport.swift
+index 080c7ae..1dcb1a8 100644
+--- a/apple/ClashClient/Sources/ConfigUI/ConfigurationEditorSupport.swift
++++ b/apple/ClashClient/Sources/ConfigUI/ConfigurationEditorSupport.swift
+@@ -410,7 +410,6 @@ extension ProfilesViewModel {
+              
+             fields = (try? container.decodeIfPresent([Lenient<ConfigurationField>].self, forKey: .fields))?
+                 .compactMap(\.value)
+-                .filter { !ConfigurationSectionKeys.isHiddenOnThisPlatform($0.path) }
+              
+             let keys = platformDecidedKeys ?? []
+             fieldCatalog = fields.flatMap { $0.isEmpty ? nil : ConfigurationFieldCatalog(fields: $0, platformKeys: keys) }
+@@ -855,8 +854,7 @@ struct ConfigurationSectionLayout: Equatable {
+                 keys = ConfigurationOutline.settingKeys(in: section).map { ($0, nil) }
+             }
+             var known = Set(keys.map(\.key))
+-            for entry in written(at: path) where known.insert(entry.key).inserted
+-                && !ConfigurationSectionKeys.isHiddenOnThisPlatform(at: (path + [entry.key]).map(ConfigurationDocumentStep.key)) {
++            for entry in written(at: path) where known.insert(entry.key).inserted {
+                 keys.append((entry.key, nil))
+             }
+              
+@@ -931,40 +929,15 @@ struct ConfigurationSectionLayout: Equatable {
+ extension ConfigurationSectionKeys {
+      
+      
+-    static let tunnelPageKeys: Set<String> = Set([
++    static let tunnelPageKeys: Set<String> = [
+         "route-address", "route-exclude-address", "route-address-set", "route-exclude-address-set",
+         "inet6-address", "loopback-address", "strict-route", "endpoint-independent-nat", "udp-timeout", "icmp-timeout",
+-    ].filter { !ConfigurationSectionKeys.isHiddenOnThisPlatform("tun." + $0) })
++    ]
+ 
+      
+      
+      
+      
+-    #if os(iOS)
+-    static let hiddenOnThisPlatform: Set<String> = ["tun.loopback-address", "listeners[*].loopback-address"]
+-    #else
+-    static let hiddenOnThisPlatform: Set<String> = []
+-    #endif
+-
+-     
+-     
+-    static func isHiddenOnThisPlatform(_ catalogPath: String) -> Bool {
+-        !hiddenOnThisPlatform.isEmpty && hiddenOnThisPlatform.contains(ConfigurationFieldCopy.sharedPath(catalogPath))
+-    }
+-
+-     
+-     
+-    static func isHiddenOnThisPlatform(at steps: [ConfigurationDocumentStep]) -> Bool {
+-        guard !hiddenOnThisPlatform.isEmpty else { return false }
+-        var path = ""
+-        for step in steps {
+-            switch step {
+-            case .key(let key): path += path.isEmpty ? key : "." + key
+-            case .index: path += "[*]"
+-            }
+-        }
+-        return hiddenOnThisPlatform.contains(path)
+-    }
+ }
+ 
+  
+diff --git a/apple/ClashClient/Sources/ConfigUI/ConfigurationEditorViews.swift b/apple/ClashClient/Sources/ConfigUI/ConfigurationEditorViews.swift
+index f3b54d7..9ad5853 100644
+--- a/apple/ClashClient/Sources/ConfigUI/ConfigurationEditorViews.swift
++++ b/apple/ClashClient/Sources/ConfigUI/ConfigurationEditorViews.swift
+@@ -4171,10 +4171,7 @@ struct ConfigurationEntryFieldRows: View {
+             }
+         }
+         var known = Set(keys.map(\.key))
+-        for item in written where known.insert(item.key).inserted
+-            && !ConfigurationSectionKeys.isHiddenOnThisPlatform(at: steps + [.key(item.key)]) {
+-            keys.append((item.key, nil))
+-        }
++        for item in written where known.insert(item.key).inserted { keys.append((item.key, nil)) }
+         return keys.filter { !skip.contains($0.key) }.map { key, field in
+             var value = written.last { $0.key == key }?.value
+              
+diff --git a/apple/ClashClient/Sources/ConfigUI/ConfigurationObjectListViews.swift b/apple/ClashClient/Sources/ConfigUI/ConfigurationObjectListViews.swift
+index 0828c31..92b0cb8 100644
+--- a/apple/ClashClient/Sources/ConfigUI/ConfigurationObjectListViews.swift
++++ b/apple/ClashClient/Sources/ConfigUI/ConfigurationObjectListViews.swift
+@@ -533,9 +533,7 @@ struct ConfigurationObjectItemView: View {
+                 }
+             }
+             if case .object(let entries)? = node {
+-                for entry in entries where known.insert(entry.key).inserted
+-                    && !ConfigurationSectionKeys.isHiddenOnThisPlatform(at:
+-                        location.steps + [.index(index)] + (path + [entry.key]).map(ConfigurationDocumentStep.key)) {
++                for entry in entries where known.insert(entry.key).inserted {
+                     rows.append(Row(key: entry.key, path: path + [entry.key], field: nil, value: entry.value))
+                 }
+             }
+diff --git a/apple/ClashClient/Sources/ConfigUI/ProfileRoutingViews.swift b/apple/ClashClient/Sources/ConfigUI/ProfileRoutingViews.swift
+index f5aece0..585bdac 100644
+--- a/apple/ClashClient/Sources/ConfigUI/ProfileRoutingViews.swift
++++ b/apple/ClashClient/Sources/ConfigUI/ProfileRoutingViews.swift
+@@ -24,7 +24,7 @@ struct ProfileRouteFocus: Equatable {
+             switch self {
+             case .excludedRoutes: ["route-exclude-address"]
+             case .ruleSetRoutes: ["route-address-set", "route-exclude-address-set"]
+-            case .tunnelAddresses: ["inet6-address", "loopback-address"].filter { !ConfigurationSectionKeys.isHiddenOnThisPlatform("tun." + $0) }
++            case .tunnelAddresses: ["inet6-address", "loopback-address"]
+             case .behavior: ["strict-route", "endpoint-independent-nat", "udp-timeout", "icmp-timeout"]
+             }
+         }
+@@ -36,7 +36,6 @@ struct ProfileRouteFocus: Equatable {
+     init(door: Door?, key: String) { self.door = door; self.key = key }
+ 
+     init?(tunKey key: String) {
+-        guard !ConfigurationSectionKeys.isHiddenOnThisPlatform("tun." + key) else { return nil }
+         switch key {
+         case "route-address": door = nil
+         case "route-exclude-address": door = .excludedRoutes
+@@ -565,13 +564,8 @@ struct ProfileRoutePresetView: View {
+     }
+ 
+     private var addressSummary: ClashDisplayText {
+-        #if os(iOS)
+-        let overrides = [draft.ipv6Addresses]
+-            .filter(\.isOverridden)
+-        #else
+         let overrides = [draft.ipv6Addresses, draft.loopbackAddresses]
+             .filter(\.isOverridden)
+-        #endif
+         guard !overrides.isEmpty else { return .copy("Source default") }
+         return .format("%@ lists customized · %@ addresses", [
+             ClashCopy.count(overrides.count, locale: locale),
+@@ -613,7 +607,7 @@ struct ProfileRoutePresetView: View {
+      
+     private var restoreDefaults: (() -> Void)? {
+         let booleans = ProfileRoutePresetDraft.inheritedKeyPaths
+-        let lists = ProfileRoutePresetDraft.inheritedListKeyPaths.filter { !ConfigurationSectionKeys.isHiddenOnThisPlatform($0) }
++        let lists = ProfileRoutePresetDraft.inheritedListKeyPaths
+         guard draft.hasOverrides(keyPaths: booleans) || draft.hasListOverrides(keyPaths: lists) else {
+             return nil
+         }
+@@ -808,7 +802,6 @@ private struct ProfileTunnelAddressesView: View {
+                     Text("You can usually leave this alone. Fill it in only if your profile says you need to.")
+                 }
+ 
+-                #if !os(iOS)
+                 Section {
+                     sourcePicker("Loopback Addresses", value: $loopbackAddresses, inherited: inheritedLoopback, upstreamDefault: UpstreamListDefault.pinned(for: "tun.loopback-address"))
+                         .modifier(ProfileRouteMark(active: marked == "loopback-address"))
+@@ -834,7 +827,6 @@ private struct ProfileTunnelAddressesView: View {
+                 } footer: {
+                     Text("Enter an IP address, like 192.168.1.1.")
+                 }
+-                #endif
+                 if let note { ProfileRouteSaveNote(note: note) }
+             }
+              

@@ -1,0 +1,78 @@
+name: Build Clash 1.0.22 loopback unsigned IPA
+
+"on":
+  workflow_dispatch:
+    inputs:
+      bundle_base:
+        description: "Bundle identifier base (reverse-DNS, e.g. org.example.clash)"
+        required: false
+        default: "org.example.clash"
+        type: string
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-ipa:
+    name: Build unsigned iOS IPA on Xcode 27
+    runs-on: xcode-27
+    timeout-minutes: 180
+    steps:
+      - name: Check out build harness
+        uses: actions/checkout@v4
+
+      - name: Build unsigned IPA
+        env:
+          BUNDLE_BASE: ${{ inputs.bundle_base || 'org.example.clash' }}
+          APP_VERSION: "1.0.22"
+          APP_BUILD: "22"
+        run: bash ./build-ipa.sh
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Clash-1.0.22-loopback-unsigned-ipa
+          path: |
+            upstream-src/Clash-1.0.22-loopback-unsigned.ipa
+            upstream-src/Clash-1.0.22-loopback-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload logs and applied diff
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            upstream-src/build/xcodebuild.log
+            upstream-src/build/bootstrap.log
+            upstream-src/build/configure.log
+            upstream-src/build/version-stamp.diff
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Publish unsigned IPA as a release asset
+        if: success() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_NAME: Clash-1.0.22-loopback-unsigned.ipa
+          TAG: loopback-1.0.22
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<'EOF'
+          Unsigned iOS IPA built from `ProjectClash/Clash-Client` commit `58383bddf4ee3ff72976a70274bb4f575afe2423` (1.0.22) with `loopback-port.patch`, which restores the 1.0.20-era iOS `tun.loopback-address` loopback feature.
+
+          This IPA is not code-signed. Sign it with your own certificate and provisioning profile before installing.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Clash 1.0.22 loopback unsigned IPA" --notes-file release-notes.md
+          else
+            gh release create "$TAG" --title "Clash 1.0.22 loopback unsigned IPA" --notes-file release-notes.md
+          fi
+          gh release upload "$TAG" "upstream-src/$IPA_NAME" "upstream-src/$IPA_NAME.sha256" --clobber
